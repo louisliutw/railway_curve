@@ -7,7 +7,7 @@ from qgis.core import (
     QgsProject, QgsFeature, QgsGeometry, QgsPointXY,
     QgsVectorLayer, QgsField, QgsFields, QgsWkbTypes,
     QgsCoordinateReferenceSystem, QgsLineString,
-    QgsCoordinateTransform
+    QgsCoordinateTransform, QgsMessageLog, Qgis
 )
 from qgis.gui import QgsMapTool
 from .railway_curve_dialog import RailwayCurveDialog
@@ -407,8 +407,11 @@ class RailwayCurve:
         else:
             radius = 10000.0  # Very large radius for nearly parallel lines
 
-        # Actual tangent length
+        # Original tangent length calculation
         tangent_length = radius * math.tan(angle_rad/2)
+
+        # But we'll use symmetric tangent length based on the farther line
+        # This will be calculated after distance comparison
 
         # Calculate tangent points on each line
         # These are the points where the curve will actually start and end
@@ -428,16 +431,61 @@ class RailwayCurve:
         if len_to_int2 > 0:
             vec_to_int2 = [vec_to_int2[0]/len_to_int2, vec_to_int2[1]/len_to_int2]
 
-        # Calculate tangent points (move from intersection back along lines)
-        tangent1 = QgsPointXY(
-            intersection.x() - tangent_length * vec_to_int1[0],
-            intersection.y() - tangent_length * vec_to_int1[1]
-        )
+        # CORRECT STRATEGY based on exp-2.png understanding:
+        # - Extend the FARTHER line to a symmetric distance
+        # - Use the CLOSER line's endpoint as the tangent point
+        # - Symmetric distance = distance of closer line to intersection
 
-        tangent2 = QgsPointXY(
-            intersection.x() - tangent_length * vec_to_int2[0],
-            intersection.y() - tangent_length * vec_to_int2[1]
-        )
+        # Use the shorter distance (closer line) as the symmetric length
+        symmetric_tangent_length = min(dist_to_intersection1, dist_to_intersection2)
+
+        # Recalculate radius based on symmetric tangent length
+        if angle_rad > 0.01:
+            symmetric_radius = symmetric_tangent_length / math.tan(angle_rad/2)
+        else:
+            symmetric_radius = 10000.0  # Very large radius for nearly parallel lines
+
+        QgsMessageLog.logMessage(f"CORRECTED: Using symmetric distance = closer line distance: {symmetric_tangent_length:.3f}", "Railway Curve", Qgis.Info)
+        QgsMessageLog.logMessage(f"Recalculated symmetric radius: {symmetric_radius:.3f}", "Railway Curve", Qgis.Info)
+
+        # Calculate tangent points: extend farther line, use closer line endpoint
+        if dist_to_intersection1 > dist_to_intersection2:
+            # L1 is farther - extend L1, use L2 endpoint
+            QgsMessageLog.logMessage("L1 is farther - extending L1, using L2 endpoint", "Railway Curve", Qgis.Info)
+            tangent1 = QgsPointXY(
+                intersection.x() - symmetric_tangent_length * vec_to_int1[0],
+                intersection.y() - symmetric_tangent_length * vec_to_int1[1]
+            )
+            tangent2 = line2_start  # Use L2 endpoint (closer line)
+        else:
+            # L2 is farther - extend L2, use L1 endpoint
+            QgsMessageLog.logMessage("L2 is farther - extending L2, using L1 endpoint", "Railway Curve", Qgis.Info)
+            tangent1 = line1_end    # Use L1 endpoint (closer line)
+            tangent2 = QgsPointXY(
+                intersection.x() - symmetric_tangent_length * vec_to_int2[0],
+                intersection.y() - symmetric_tangent_length * vec_to_int2[1]
+            )
+
+        # Use the symmetric values for further calculations
+        radius = symmetric_radius
+
+        QgsMessageLog.logMessage(f"Original calculated tangent length: {tangent_length:.3f}", "Railway Curve", Qgis.Info)
+        QgsMessageLog.logMessage(f"line1_end: ({line1_end.x():.3f}, {line1_end.y():.3f})", "Railway Curve", Qgis.Info)
+        QgsMessageLog.logMessage(f"tangent1 (Point B): ({tangent1.x():.3f}, {tangent1.y():.3f})", "Railway Curve", Qgis.Info)
+        QgsMessageLog.logMessage(f"line2_start: ({line2_start.x():.3f}, {line2_start.y():.3f})", "Railway Curve", Qgis.Info)
+        QgsMessageLog.logMessage(f"tangent2 (Point C): ({tangent2.x():.3f}, {tangent2.y():.3f})", "Railway Curve", Qgis.Info)
+
+        dist_line1_to_tangent1 = QgsGeometry.fromPointXY(line1_end).distance(QgsGeometry.fromPointXY(tangent1))
+        dist_line2_to_tangent2 = QgsGeometry.fromPointXY(line2_start).distance(QgsGeometry.fromPointXY(tangent2))
+        QgsMessageLog.logMessage(f"Distance line1_end to tangent1 (B): {dist_line1_to_tangent1:.6f}", "Railway Curve", Qgis.Info)
+        QgsMessageLog.logMessage(f"Distance line2_start to tangent2 (C): {dist_line2_to_tangent2:.6f}", "Railway Curve", Qgis.Info)
+
+        # CRITICAL CHECK: Are we calculating tangent points correctly?
+        # If L1 needs extension, tangent1 should be beyond line1_end
+        # If L2 needs extension, tangent2 should be beyond line2_start
+        # But in current implementation, BOTH tangents are calculated the same way!
+        QgsMessageLog.logMessage("ISSUE IDENTIFIED: Both tangent points calculated using same tangent_length!", "Railway Curve", Qgis.Warning)
+        QgsMessageLog.logMessage("This means both lines will always need 'extension' which is wrong!", "Railway Curve", Qgis.Warning)
 
         # Calculate the center of the circular arc
         # The center is located such that it's equidistant (radius) from both tangent points
@@ -474,13 +522,32 @@ class RailwayCurve:
 
         angle_deg = math.degrees(angle_rad)
 
-        # Check if we need to extend the lines to reach the tangent points
-        # Use smaller tolerance for geographic coordinates
+        # According to CLAUDE.md strategy and exp-2.png:
+        # - Extend the line that is CLOSER to the intersection point A
+        # - The other line (farther from A) uses a point on its existing segment
+        # - This ensures AB = AC symmetry
+
+        # Debug messages using QGIS message log
+        QgsMessageLog.logMessage(f"Distance from line1_end to intersection: {dist_to_intersection1:.3f}", "Railway Curve", Qgis.Info)
+        QgsMessageLog.logMessage(f"Distance from line2_start to intersection: {dist_to_intersection2:.3f}", "Railway Curve", Qgis.Info)
+
+        # Determine which line needs extension based on distance to intersection
+        # The line with LONGER distance to intersection needs to be extended (correct understanding)
+        if dist_to_intersection1 > dist_to_intersection2:
+            # L1 is farther from intersection, extend L1
+            need_extend1 = True
+            need_extend2 = False
+            QgsMessageLog.logMessage("L1 is farther from intersection - extending L1 only", "Railway Curve", Qgis.Info)
+        else:
+            # L2 is farther from intersection, extend L2
+            need_extend1 = False
+            need_extend2 = True
+            QgsMessageLog.logMessage("L2 is farther from intersection - extending L2 only", "Railway Curve", Qgis.Info)
+
+        QgsMessageLog.logMessage(f"Extension flags: need_extend1={need_extend1}, need_extend2={need_extend2}", "Railway Curve", Qgis.Info)
+        QgsMessageLog.logMessage(f"According to strategy: L1 needs extension = {need_extend1}, L2 needs extension = {need_extend2}", "Railway Curve", Qgis.Info)
+
         tolerance = 0.00001 if layer_crs.isGeographic() else 0.01
-        need_extend1 = QgsGeometry.fromPointXY(line1_end).distance(
-            QgsGeometry.fromPointXY(tangent1)) > tolerance
-        need_extend2 = QgsGeometry.fromPointXY(line2_start).distance(
-            QgsGeometry.fromPointXY(tangent2)) > tolerance
 
         # Generate the curve points between tangent points
         curve_points = self.generate_curve_points(tangent1, tangent2, center, radius)
@@ -496,22 +563,6 @@ class RailwayCurve:
             line1_end = line1[-1]
             line2_start = line2[0]
 
-        # Build the complete geometry
-        all_points = []
-
-        # If line1 doesn't reach tangent1, add extension
-        if need_extend1:
-            all_points.append(line1_end)
-            # The curve will start from tangent1
-
-        # Add the curve
-        all_points.extend(curve_points)
-
-        # If line2 doesn't reach tangent2, add extension
-        if need_extend2:
-            # The curve ends at tangent2
-            all_points.append(line2_start)
-
         # Check if layer was already in editing mode
         was_editing = layer.isEditable()
 
@@ -524,25 +575,34 @@ class RailwayCurve:
         # Add all points from line1 (preserve the original shape)
         joined_points.extend(line1)
 
-        # Add extension from line1_end to tangent1 if needed
+        # Add extension from line1_end to tangent1 if L1 needs extension
         if need_extend1:
+            QgsMessageLog.logMessage("Adding L1 extension to tangent1 (Point B)", "Railway Curve", Qgis.Info)
             joined_points.append(tangent1)
+        else:
+            QgsMessageLog.logMessage("NOT extending L1 - tangent1 is on existing L1 segment", "Railway Curve", Qgis.Info)
 
         # Add curve points (from tangent1 to tangent2)
-        # Make sure we actually have curve points
         if len(curve_points) > 0:
+            QgsMessageLog.logMessage(f"Adding {len(curve_points)} curve points from B to C", "Railway Curve", Qgis.Info)
             joined_points.extend(curve_points)
         else:
             # If no curve points, add a direct connection (fallback)
+            QgsMessageLog.logMessage("No curve points - adding direct connection", "Railway Curve", Qgis.Warning)
             joined_points.append(line1_end)
             joined_points.append(line2_start)
 
-        # Add extension from tangent2 to line2_start if needed
+        # Add connection from tangent2 (Point C) to line2_start, then line2
         if need_extend2:
+            QgsMessageLog.logMessage("Adding L2 extension: connecting from tangent2 (Point C) to line2_start", "Railway Curve", Qgis.Info)
+            # Curve ends at tangent2, add connection to line2_start
             joined_points.append(line2_start)
-
-        # Add all points from line2 (preserve the original shape)
-        joined_points.extend(line2)
+            # Then add the rest of line2
+            joined_points.extend(line2)
+        else:
+            QgsMessageLog.logMessage("NOT extending L2 - tangent2 is on existing L2 segment", "Railway Curve", Qgis.Info)
+            # tangent2 is on line2, so just add line2 from tangent2 position
+            joined_points.extend(line2)
 
         # Remove consecutive duplicate points
         final_points = []
