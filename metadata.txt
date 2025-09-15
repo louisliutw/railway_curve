@@ -4,7 +4,7 @@
 name=Railway Curve
 qgisMinimumVersion=3.0
 description=Connect straight line segments with a curve
-version=1.0.0
+version=1.1.0
 author=Louis Liu
 email=louisliu@locomotion.tw
 
