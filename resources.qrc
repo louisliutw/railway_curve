@@ -1,0 +1,5 @@
+<RCC>
+    <qresource prefix="/plugins/railway_curve" >
+        <file>icon.png</file>
+    </qresource>
+</RCC>
